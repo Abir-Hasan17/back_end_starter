@@ -1,8 +1,11 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/user.model');
+const UnverifiedUser = require('../models/unverifiedUser.model').default;
 const generateTokens = require('../utils/generateTokens');
+const sendVerificationEmail = require('../utils/sendVerificationEmail').default;
 const validator = require('validator');
 const passport = require('../config/passport');
+const crypto = require('crypto');
 require('colors');
 
 const cookieOptions = (maxAge) => ({
@@ -10,7 +13,7 @@ const cookieOptions = (maxAge) => ({
   secure: process.env.NODE_ENV === 'production',
   sameSite: 'strict',
   maxAge,
-  path: '/'
+  path: '/',
 });
 
 const sanitizeUser = (user) => {
@@ -18,41 +21,64 @@ const sanitizeUser = (user) => {
   return userObj;
 };
 
-
 // ─────────── Register ───────────
 exports.register = async (req, res) => {
   const { username, email, password } = req.body;
 
   // Basic validations
   if (!username || !email || !password) {
-    return res.status(400).json({ message: 'Please provide all required fields' });
+    return res
+      .status(400)
+      .json({ message: 'Please provide all required fields' });
   }
 
   if (!validator.isEmail(email)) {
     return res.status(400).json({ message: 'Invalid email address' });
   }
 
-  if (password.length < 8 || !/\d/.test(password) || !/[!@#$%^&*(),.?":{}|<>]/.test(password)) {
-    return res.status(400).json({ message: 'Password must be at least 8 characters, include a number and special character' });
+  if (
+    password.length < 8 ||
+    !/\d/.test(password) ||
+    !/[!@#$%^&*(),.?":{}|<>]/.test(password)
+  ) {
+    return res.status(400).json({
+      message:
+        'Password must be at least 8 characters, include a number and special character',
+    });
   }
 
   try {
     const existingUser = await User.findOne({ email });
-    if (existingUser) return res.status(400).json({ message: 'Email already exists' });
+    if (existingUser)
+      return res.status(400).json({ message: 'Email already exists' });
 
-    // Create new user (password hashing handled by model pre-save hook)
-    const newUser = await User.create({ username, email, password });
+    const existingUnverifiedUser = await UnverifiedUser.findOne({ email });
+    if (existingUnverifiedUser) {
+      await UnverifiedUser.deleteOne({ email });
+    }
 
-    const { accessToken, refreshToken } = generateTokens(newUser._id);
+    const verificationToken = crypto.randomBytes(32).toString('hex');
+    const hashedToken = crypto
+      .createHash('sha256')
+      .update(verificationToken)
+      .digest('hex');
+    const tokenExpires = new Date(Date.now() + 48 * 60 * 60 * 1000); // 48 hours
 
-    res.cookie('accessToken', accessToken, cookieOptions(15 * 60 * 1000));
-    res.cookie('refreshToken', refreshToken, cookieOptions(7 * 24 * 60 * 60 * 1000));
+    const unverifiedUser = new UnverifiedUser({
+      name: username,
+      email,
+      password,
+      verificationToken: hashedToken,
+      tokenExpires,
+    });
 
-    console.log(`Registered: ${email}`.green.bold);
+    await unverifiedUser.save();
+
+    await sendVerificationEmail(email, verificationToken);
 
     res.status(201).json({
-      message: 'Registered successfully',
-      user: sanitizeUser(newUser)
+      message:
+        'Registration successful. Please check your email to verify your account.',
     });
   } catch (err) {
     console.error(`Register Error: ${err.message}`.red.bold);
@@ -63,11 +89,14 @@ exports.register = async (req, res) => {
 // ─────────── Login ───────────
 exports.login = async (req, res) => {
   const { email, password } = req.body;
-  if (!email || !password) return res.status(400).json({ message: 'Please provide both email and password' });
+  if (!email || !password)
+    return res
+      .status(400)
+      .json({ message: 'Please provide both email and password' });
 
   try {
     const user = await User.findOne({ email }).select('+password');
-    
+
     if (!user || !(await user.correctPassword(password, user.password))) {
       return res.status(401).json({ message: 'Invalid credentials' });
     }
@@ -79,17 +108,70 @@ exports.login = async (req, res) => {
     const { accessToken, refreshToken } = generateTokens(user._id);
 
     res.cookie('accessToken', accessToken, cookieOptions(15 * 60 * 1000));
-    res.cookie('refreshToken', refreshToken, cookieOptions(7 * 24 * 60 * 60 * 1000));
+    res.cookie(
+      'refreshToken',
+      refreshToken,
+      cookieOptions(7 * 24 * 60 * 60 * 1000)
+    );
 
     console.log(`Logged in: ${email}`.blue.bold);
 
     res.status(200).json({
       message: 'Logged in successfully',
-      user: sanitizeUser(user)
+      user: sanitizeUser(user),
     });
   } catch (err) {
     console.error(`Login Error: ${err.message}`.red.bold);
     res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// ─────────── Verify Email ───────────
+exports.verifyEmail = async (req, res) => {
+  try {
+    const { token } = req.params;
+    const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+
+    const unverifiedUser = await UnverifiedUser.findOne({
+      verificationToken: hashedToken,
+      tokenExpires: { $gt: Date.now() },
+    });
+
+    if (!unverifiedUser) {
+      return res
+        .status(400)
+        .json({ message: 'Invalid or expired verification token.' });
+    }
+
+    const { name, email, password } = unverifiedUser;
+
+    const newUser = await User.create({
+      username: name,
+      email,
+      password,
+      isVerified: true,
+    });
+
+    await unverifiedUser.deleteOne();
+
+    const { accessToken, refreshToken } = generateTokens(newUser._id);
+
+    res.cookie('accessToken', accessToken, cookieOptions(15 * 60 * 1000));
+    res.cookie(
+      'refreshToken',
+      refreshToken,
+      cookieOptions(7 * 24 * 60 * 60 * 1000)
+    );
+
+    console.log(`Verified and logged in: ${email}`.blue.bold);
+
+    res.status(200).json({
+      message: 'Email verified and logged in successfully',
+      user: sanitizeUser(newUser),
+    });
+  } catch (err) {
+    console.error(`Email Verification Error: ${err.message}`.red.bold);
+    res.status(500).json({ message: 'Server error during email verification' });
   }
 };
 
@@ -125,7 +207,6 @@ exports.logout = (req, res) => {
   }
 };
 
-
 // ─────────── Refresh Token ───────────
 exports.refreshToken = (req, res) => {
   const refreshTokenFromClient = req.cookies.refreshToken;
@@ -135,11 +216,18 @@ exports.refreshToken = (req, res) => {
   }
 
   try {
-    const decoded = jwt.verify(refreshTokenFromClient, process.env.JWT_REFRESH_SECRET);
+    const decoded = jwt.verify(
+      refreshTokenFromClient,
+      process.env.JWT_REFRESH_SECRET
+    );
     const { accessToken, refreshToken } = generateTokens(decoded.userId);
 
     res.cookie('accessToken', accessToken, cookieOptions(15 * 60 * 1000));
-    res.cookie('refreshToken', refreshToken, cookieOptions(7 * 24 * 60 * 60 * 1000));
+    res.cookie(
+      'refreshToken',
+      refreshToken,
+      cookieOptions(7 * 24 * 60 * 60 * 1000)
+    );
 
     res.status(200).json({ message: 'Tokens refreshed successfully' });
   } catch (err) {
@@ -173,17 +261,21 @@ exports.handleGoogleCallback = [
     try {
       // User object is already set by passport
       const user = req.user;
-      
+
       // Update last login
       user.lastLogin = Date.now();
-      
+
       await user.save({ validateBeforeSave: false });
 
       // Generate JWT tokens
       const { accessToken, refreshToken } = generateTokens(user._id);
       // Set cookies
       res.cookie('accessToken', accessToken, cookieOptions(15 * 60 * 1000));
-      res.cookie('refreshToken', refreshToken, cookieOptions(7 * 24 * 60 * 60 * 1000));
+      res.cookie(
+        'refreshToken',
+        refreshToken,
+        cookieOptions(7 * 24 * 60 * 60 * 1000)
+      );
 
       console.log(`Logged in via Google: ${user.email}`.blue.bold);
 
@@ -192,7 +284,7 @@ exports.handleGoogleCallback = [
     } catch (err) {
       console.error(`Google Auth Error: ${err.message}`.red.bold);
     }
-  }
+  },
 ];
 
 // ─────────── oAuth 2.0 GitHub ───────────
@@ -213,7 +305,11 @@ exports.handleGithubCallback = [
       const { accessToken, refreshToken } = generateTokens(user._id);
 
       res.cookie('accessToken', accessToken, cookieOptions(15 * 60 * 1000));
-      res.cookie('refreshToken', refreshToken, cookieOptions(7 * 24 * 60 * 60 * 1000));
+      res.cookie(
+        'refreshToken',
+        refreshToken,
+        cookieOptions(7 * 24 * 60 * 60 * 1000)
+      );
 
       console.log(`Logged in via GitHub: ${user.email}`.cyan.bold);
       res.redirect(process.env.FRONTEND_URL || '/');
@@ -241,7 +337,11 @@ exports.handleFacebookCallback = [
       const { accessToken, refreshToken } = generateTokens(user._id);
 
       res.cookie('accessToken', accessToken, cookieOptions(15 * 60 * 1000));
-      res.cookie('refreshToken', refreshToken, cookieOptions(7 * 24 * 60 * 60 * 1000));
+      res.cookie(
+        'refreshToken',
+        refreshToken,
+        cookieOptions(7 * 24 * 60 * 60 * 1000)
+      );
 
       console.log(`Logged in via Facebook: ${user.email}`.magenta.bold);
       res.redirect(process.env.FRONTEND_URL || '/');
