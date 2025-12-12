@@ -112,19 +112,20 @@ userSchema.virtual('provider').get(function () {
  * Pre-save hook: hash password if modified
  */
 userSchema.pre('save', async function (next) {
+  // Only run this function if password was actually modified
   if (!this.isModified('password')) return next();
 
-  try {
-    this.password = await bcrypt.hash(this.password, 12);
-
-    if (!this.isNew) {
-      this.passwordChangedAt = Date.now() - 1000;
-    }
-
-    next();
-  } catch (err) {
-    next(err);
+  // Check if the password is a bcrypt hash
+  if (this.password.startsWith('$2a$') || this.password.startsWith('$2b$')) {
+    return next();
   }
+
+  // Hash the password with cost of 12
+  this.password = await bcrypt.hash(this.password, 12);
+
+  // Delete passwordConfirm field
+  // this.passwordConfirm = undefined;
+  next();
 });
 
 /**
